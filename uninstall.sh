@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# Voice-to-Text Uninstaller
+# Voice-to-Text Uninstaller (Linux and macOS)
 
 INSTALL_DIR="$HOME/.local/share/voice-to-text"
 CONFIG_DIR="$HOME/.config/voice-to-text"
@@ -14,6 +14,12 @@ NC='\033[0m'
 info() { echo -e "[INFO] $1"; }
 success() { echo -e "${GREEN}[OK]${NC} $1"; }
 warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
+
+# Detect platform
+IS_MACOS=false
+if [[ "$(uname)" == "Darwin" ]]; then
+    IS_MACOS=true
+fi
 
 echo ""
 echo "Voice-to-Text Uninstaller"
@@ -34,7 +40,12 @@ success "Daemon stopped"
 
 # Remove autostart
 info "Removing autostart..."
-rm -f "$HOME/.config/autostart/voice-to-text.desktop"
+if $IS_MACOS; then
+    launchctl unload "$HOME/Library/LaunchAgents/com.voice-to-text.daemon.plist" 2>/dev/null || true
+    rm -f "$HOME/Library/LaunchAgents/com.voice-to-text.daemon.plist"
+else
+    rm -f "$HOME/.config/autostart/voice-to-text.desktop"
+fi
 success "Autostart removed"
 
 # Remove control scripts

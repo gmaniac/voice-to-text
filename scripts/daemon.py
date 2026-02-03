@@ -1,15 +1,11 @@
 #!/usr/bin/env python3
 """
 Voice-to-Text Daemon with Hold-to-Record
-- Hold Ctrl+Alt+Space to record
+- Hold Ctrl+Alt+Space (Linux) or Cmd+Alt+Space (macOS) to record
 - Circular overlay with radial audio visualization
 - Processes audio with whisper.cpp on release
+- Cross-platform: Linux and macOS
 """
-
-import gi
-gi.require_version('Gtk', '3.0')
-gi.require_version('Gdk', '3.0')
-from gi.repository import Gtk, Gdk, GLib
 
 import subprocess
 import threading
@@ -19,8 +15,35 @@ import signal
 import sys
 import struct
 import math
+import platform
 from pathlib import Path
 from datetime import datetime
+
+# Detect platform
+IS_MACOS = platform.system() == "Darwin"
+IS_LINUX = platform.system() == "Linux"
+
+# Platform-specific imports
+if IS_LINUX:
+    import gi
+    gi.require_version('Gtk', '3.0')
+    gi.require_version('Gdk', '3.0')
+    from gi.repository import Gtk, Gdk, GLib
+elif IS_MACOS:
+    # macOS uses a simpler approach - AppKit for overlay
+    try:
+        from AppKit import (NSWindow, NSView, NSColor, NSBezierPath,
+                           NSApplication, NSFloatingWindowLevel,
+                           NSBorderlessWindowMask, NSBackingStoreBuffered,
+                           NSScreen, NSTimer, NSRunLoop, NSDefaultRunLoopMode,
+                           NSFont, NSFontAttributeName, NSForegroundColorAttributeName,
+                           NSMutableDictionary, NSString, NSMakeRect, NSMakePoint)
+        from PyObjCTools import AppHelper
+        import objc
+        APPKIT_AVAILABLE = True
+    except ImportError:
+        APPKIT_AVAILABLE = False
+        print("AppKit not available - overlay disabled on macOS", file=sys.stderr)
 
 # Try to import pynput
 PYNPUT_AVAILABLE = False
@@ -32,7 +55,6 @@ except ImportError as e:
     print(f"pynput not available: {e}", file=sys.stderr)
     sys.exit(1)
 
-# Configuration
 # Paths - updated by install.sh
 WHISPER_BIN = "INSTALL_DIR/whisper.cpp/build/bin/whisper-cli"
 WHISPER_MODEL = "INSTALL_DIR/whisper.cpp/models/ggml-base.en.bin"
@@ -43,259 +65,464 @@ TRANSCRIPT_DIR = Path("INSTALL_DIR/transcripts")
 RECORDING_DIR.mkdir(parents=True, exist_ok=True)
 TRANSCRIPT_DIR.mkdir(parents=True, exist_ok=True)
 
-# Key combinations for recording (Ctrl+Alt+Space)
-RECORD_COMBOS = [
-    {keyboard.Key.ctrl_l, keyboard.Key.alt_l, keyboard.Key.space},
-    {keyboard.Key.ctrl_r, keyboard.Key.alt_l, keyboard.Key.space},
-    {keyboard.Key.ctrl_l, keyboard.Key.alt_r, keyboard.Key.space},
-    {keyboard.Key.ctrl_r, keyboard.Key.alt_r, keyboard.Key.space},
-]
+# Key combinations for recording
+if IS_MACOS:
+    # Cmd+Alt+Space on macOS
+    RECORD_COMBOS = [
+        {keyboard.Key.cmd, keyboard.Key.alt_l, keyboard.Key.space},
+        {keyboard.Key.cmd, keyboard.Key.alt_r, keyboard.Key.space},
+        {keyboard.Key.cmd_r, keyboard.Key.alt_l, keyboard.Key.space},
+        {keyboard.Key.cmd_r, keyboard.Key.alt_r, keyboard.Key.space},
+    ]
+    MODIFIER_KEYS = (keyboard.Key.cmd, keyboard.Key.cmd_r,
+                     keyboard.Key.alt_l, keyboard.Key.alt_r,
+                     keyboard.Key.space)
+else:
+    # Ctrl+Alt+Space on Linux
+    RECORD_COMBOS = [
+        {keyboard.Key.ctrl_l, keyboard.Key.alt_l, keyboard.Key.space},
+        {keyboard.Key.ctrl_r, keyboard.Key.alt_l, keyboard.Key.space},
+        {keyboard.Key.ctrl_l, keyboard.Key.alt_r, keyboard.Key.space},
+        {keyboard.Key.ctrl_r, keyboard.Key.alt_r, keyboard.Key.space},
+    ]
+    MODIFIER_KEYS = (keyboard.Key.ctrl_l, keyboard.Key.ctrl_r,
+                     keyboard.Key.alt_l, keyboard.Key.alt_r,
+                     keyboard.Key.space)
 
 
-class CircularOverlay(Gtk.Window):
-    """Circular overlay with microphone icon and radial audio visualization"""
+# =============================================================================
+# Platform-specific utilities
+# =============================================================================
 
-    def __init__(self):
-        super().__init__(type=Gtk.WindowType.POPUP)
+def record_audio(output_path):
+    """Start audio recording, returns process handle"""
+    if IS_MACOS:
+        # Use sox on macOS (installed via Homebrew)
+        return subprocess.Popen(
+            ['sox', '-d', '-r', '16000', '-c', '1', '-b', '16', str(output_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL
+        )
+    else:
+        # Use pw-record on Linux
+        return subprocess.Popen(
+            ['pw-record', '--rate', '16000', '--channels', '1', str(output_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL
+        )
 
-        self.size = 140  # Diameter of the overlay
 
-        self.set_decorated(False)
-        self.set_keep_above(True)
-        self.set_skip_taskbar_hint(True)
-        self.set_skip_pager_hint(True)
-        self.set_accept_focus(False)
-        self.set_can_focus(False)
-        self.set_resizable(False)
+def copy_to_clipboard(text):
+    """Copy text to system clipboard"""
+    if IS_MACOS:
+        subprocess.run(['pbcopy'], input=text.encode(), check=True)
+    else:
+        subprocess.run(['xclip', '-selection', 'clipboard'],
+                      input=text.encode(), check=True)
+        subprocess.run(['xclip', '-selection', 'primary'],
+                      input=text.encode(), check=True)
 
-        # Make window transparent
-        screen = self.get_screen()
-        visual = screen.get_rgba_visual()
-        if visual:
-            self.set_visual(visual)
-        self.set_app_paintable(True)
 
-        self.set_size_request(self.size, self.size)
+def send_notification(title, message):
+    """Send system notification"""
+    try:
+        if IS_MACOS:
+            # Use osascript for macOS notifications
+            script = f'display notification "{message}" with title "{title}"'
+            subprocess.run(['osascript', '-e', script], check=False, capture_output=True)
+        else:
+            subprocess.run(['notify-send', '-t', '3000', title, message],
+                          check=False, capture_output=True)
+    except:
+        pass
+    print(f"Notify: {message}", file=sys.stderr)
 
-        # Drawing area
-        self.drawing_area = Gtk.DrawingArea()
-        self.drawing_area.set_size_request(self.size, self.size)
-        self.drawing_area.connect('draw', self.on_draw)
-        self.add(self.drawing_area)
 
-        self.audio_level = 0.0
-        self.level_history = [0.0] * 32  # History for radial bars
-        self.is_speech = False
-        self.state = "idle"  # idle, recording, processing
-        self.pulse_phase = 0.0  # For processing animation
-
-        self.connect('draw', self.on_draw_window)
-
-    def on_draw_window(self, widget, cr):
-        """Make window background fully transparent"""
-        cr.set_source_rgba(0, 0, 0, 0)
-        cr.set_operator(0)  # CAIRO_OPERATOR_CLEAR
-        cr.paint()
-        cr.set_operator(1)  # CAIRO_OPERATOR_OVER
-        return False
-
-    def on_draw(self, widget, cr):
-        """Draw the circular overlay"""
-        width = widget.get_allocated_width()
-        height = widget.get_allocated_height()
-        cx, cy = width / 2, height / 2
-
-        # Outer radius for the visualization
-        outer_radius = min(width, height) / 2 - 5
-        inner_radius = outer_radius - 20
-        mic_radius = inner_radius - 8
-
-        # Draw dark circular background
-        cr.set_source_rgba(0.08, 0.08, 0.08, 0.95)
-        cr.arc(cx, cy, outer_radius, 0, 2 * math.pi)
-        cr.fill()
-
-        # Draw dotted circle
-        cr.set_source_rgba(0.4, 0.4, 0.4, 0.8)
-        cr.set_line_width(1.5)
-        dot_radius = inner_radius + 2
-        num_dots = 48
-        for i in range(num_dots):
-            angle = (i / num_dots) * 2 * math.pi - math.pi / 2
-            dot_x = cx + dot_radius * math.cos(angle)
-            dot_y = cy + dot_radius * math.sin(angle)
-            cr.arc(dot_x, dot_y, 1.2, 0, 2 * math.pi)
-            cr.fill()
-
-        # Draw radial audio level bars
-        if self.state == "recording":
-            num_bars = 32
-            bar_width = 0.12  # radians
-
-            for i, level in enumerate(self.level_history):
-                angle = (i / num_bars) * 2 * math.pi - math.pi / 2
-
-                # Bar height based on level
-                bar_height = 4 + level * 18
-
-                # Color: white/gray based on level
-                if level > 0.1:
-                    alpha = 0.5 + level * 0.5
-                    cr.set_source_rgba(1, 1, 1, alpha)
-                else:
-                    cr.set_source_rgba(0.5, 0.5, 0.5, 0.4)
-
-                # Draw bar as a line from inner_radius outward
-                start_r = inner_radius + 5
-                end_r = start_r + bar_height
-
-                x1 = cx + start_r * math.cos(angle)
-                y1 = cy + start_r * math.sin(angle)
-                x2 = cx + end_r * math.cos(angle)
-                y2 = cy + end_r * math.sin(angle)
-
-                cr.set_line_width(3)
-                cr.set_line_cap(1)  # Round cap
-                cr.move_to(x1, y1)
-                cr.line_to(x2, y2)
-                cr.stroke()
-
-        elif self.state == "processing":
-            # Animated spinning arc for processing
-            num_segments = 8
-            for i in range(num_segments):
-                angle = self.pulse_phase + (i / num_segments) * 2 * math.pi
-                alpha = 0.2 + 0.6 * ((num_segments - i) / num_segments)
-                cr.set_source_rgba(0.4, 0.6, 1.0, alpha)
-
-                arc_start = angle - 0.15
-                arc_end = angle + 0.15
-                cr.set_line_width(4)
-                cr.arc(cx, cy, inner_radius + 10, arc_start, arc_end)
-                cr.stroke()
-
-        # Draw microphone icon
-        self._draw_microphone(cr, cx, cy, mic_radius * 0.5)
-
-        return True
-
-    def _draw_microphone(self, cr, cx, cy, scale):
-        """Draw a microphone icon"""
-        # Microphone body (rounded rectangle/capsule)
-        mic_width = scale * 0.6
-        mic_height = scale * 1.0
-        mic_top = cy - mic_height * 0.6
-
-        cr.set_source_rgba(1, 1, 1, 0.95)
-
-        # Rounded top
-        cr.arc(cx, mic_top + mic_width/2, mic_width/2, math.pi, 0)
-        # Right side
-        cr.line_to(cx + mic_width/2, mic_top + mic_height - mic_width/2)
-        # Rounded bottom
-        cr.arc(cx, mic_top + mic_height - mic_width/2, mic_width/2, 0, math.pi)
-        # Left side
-        cr.close_path()
-        cr.fill()
-
-        # Stand arc
-        stand_top = mic_top + mic_height + 3
-        stand_radius = mic_width * 0.8
-        cr.set_line_width(3)
-        cr.arc(cx, mic_top + mic_height * 0.7, stand_radius, 0.2 * math.pi, 0.8 * math.pi)
-        cr.stroke()
-
-        # Stand stem
-        stem_top = stand_top + stand_radius * 0.5
-        stem_bottom = stem_top + scale * 0.3
-        cr.set_line_width(3)
-        cr.move_to(cx, stem_top)
-        cr.line_to(cx, stem_bottom)
-        cr.stroke()
-
-        # Stand base
-        base_width = scale * 0.5
-        cr.move_to(cx - base_width/2, stem_bottom)
-        cr.line_to(cx + base_width/2, stem_bottom)
-        cr.stroke()
-
-    def update_level(self, level, is_speech):
-        """Update audio level display"""
-        self.audio_level = level
-        self.is_speech = is_speech
-
-        # Shift history and add new level
-        self.level_history.pop(0)
-        self.level_history.append(level)
-
-        self.drawing_area.queue_draw()
-
-    def set_state(self, state):
-        """Set overlay state: idle, recording, processing"""
-        self.state = state
-        self.drawing_area.queue_draw()
-
-    def animate_processing(self):
-        """Animate the processing spinner"""
-        if self.state == "processing":
-            self.pulse_phase += 0.15
-            self.drawing_area.queue_draw()
-            return True
-        return False
-
-    def position_at_focused_window(self):
-        """Position overlay at bottom-center of focused window"""
+def get_focused_window_geometry():
+    """Get geometry of focused window, returns (x, y, width, height) or None"""
+    if IS_MACOS:
+        # macOS - just use screen center for now
+        return None
+    else:
         try:
             result = subprocess.run(
                 ['xdotool', 'getactivewindow', 'getwindowgeometry', '--shell'],
                 capture_output=True, text=True, timeout=1
             )
-
             if result.returncode == 0:
                 geom = {}
                 for line in result.stdout.strip().split('\n'):
                     if '=' in line:
                         key, val = line.split('=', 1)
                         geom[key] = int(val)
-
                 if all(k in geom for k in ['X', 'Y', 'WIDTH', 'HEIGHT']):
-                    x = geom['X'] + (geom['WIDTH'] - self.size) // 2
-                    y = geom['Y'] + geom['HEIGHT'] - self.size - 40
-                    self.move(x, y)
+                    return (geom['X'], geom['Y'], geom['WIDTH'], geom['HEIGHT'])
+        except:
+            pass
+    return None
+
+
+# =============================================================================
+# Linux GTK Overlay
+# =============================================================================
+
+if IS_LINUX:
+    class CircularOverlay(Gtk.Window):
+        """Circular overlay with microphone icon and radial audio visualization"""
+
+        def __init__(self):
+            super().__init__(type=Gtk.WindowType.POPUP)
+
+            self.size = 140
+
+            self.set_decorated(False)
+            self.set_keep_above(True)
+            self.set_skip_taskbar_hint(True)
+            self.set_skip_pager_hint(True)
+            self.set_accept_focus(False)
+            self.set_can_focus(False)
+            self.set_resizable(False)
+
+            screen = self.get_screen()
+            visual = screen.get_rgba_visual()
+            if visual:
+                self.set_visual(visual)
+            self.set_app_paintable(True)
+
+            self.set_size_request(self.size, self.size)
+
+            self.drawing_area = Gtk.DrawingArea()
+            self.drawing_area.set_size_request(self.size, self.size)
+            self.drawing_area.connect('draw', self.on_draw)
+            self.add(self.drawing_area)
+
+            self.audio_level = 0.0
+            self.level_history = [0.0] * 32
+            self.is_speech = False
+            self.state = "idle"
+            self.pulse_phase = 0.0
+
+            self.connect('draw', self.on_draw_window)
+
+        def on_draw_window(self, widget, cr):
+            cr.set_source_rgba(0, 0, 0, 0)
+            cr.set_operator(0)
+            cr.paint()
+            cr.set_operator(1)
+            return False
+
+        def on_draw(self, widget, cr):
+            width = widget.get_allocated_width()
+            height = widget.get_allocated_height()
+            cx, cy = width / 2, height / 2
+
+            outer_radius = min(width, height) / 2 - 5
+            inner_radius = outer_radius - 20
+            mic_radius = inner_radius - 8
+
+            cr.set_source_rgba(0.08, 0.08, 0.08, 0.95)
+            cr.arc(cx, cy, outer_radius, 0, 2 * math.pi)
+            cr.fill()
+
+            cr.set_source_rgba(0.4, 0.4, 0.4, 0.8)
+            cr.set_line_width(1.5)
+            dot_radius = inner_radius + 2
+            num_dots = 48
+            for i in range(num_dots):
+                angle = (i / num_dots) * 2 * math.pi - math.pi / 2
+                dot_x = cx + dot_radius * math.cos(angle)
+                dot_y = cy + dot_radius * math.sin(angle)
+                cr.arc(dot_x, dot_y, 1.2, 0, 2 * math.pi)
+                cr.fill()
+
+            if self.state == "recording":
+                num_bars = 32
+                for i, level in enumerate(self.level_history):
+                    angle = (i / num_bars) * 2 * math.pi - math.pi / 2
+                    bar_height = 4 + level * 18
+
+                    if level > 0.1:
+                        alpha = 0.5 + level * 0.5
+                        cr.set_source_rgba(1, 1, 1, alpha)
+                    else:
+                        cr.set_source_rgba(0.5, 0.5, 0.5, 0.4)
+
+                    start_r = inner_radius + 5
+                    end_r = start_r + bar_height
+
+                    x1 = cx + start_r * math.cos(angle)
+                    y1 = cy + start_r * math.sin(angle)
+                    x2 = cx + end_r * math.cos(angle)
+                    y2 = cy + end_r * math.sin(angle)
+
+                    cr.set_line_width(3)
+                    cr.set_line_cap(1)
+                    cr.move_to(x1, y1)
+                    cr.line_to(x2, y2)
+                    cr.stroke()
+
+            elif self.state == "processing":
+                num_segments = 8
+                for i in range(num_segments):
+                    angle = self.pulse_phase + (i / num_segments) * 2 * math.pi
+                    alpha = 0.2 + 0.6 * ((num_segments - i) / num_segments)
+                    cr.set_source_rgba(0.4, 0.6, 1.0, alpha)
+
+                    arc_start = angle - 0.15
+                    arc_end = angle + 0.15
+                    cr.set_line_width(4)
+                    cr.arc(cx, cy, inner_radius + 10, arc_start, arc_end)
+                    cr.stroke()
+
+            self._draw_microphone(cr, cx, cy, mic_radius * 0.5)
+            return True
+
+        def _draw_microphone(self, cr, cx, cy, scale):
+            mic_width = scale * 0.6
+            mic_height = scale * 1.0
+            mic_top = cy - mic_height * 0.6
+
+            cr.set_source_rgba(1, 1, 1, 0.95)
+
+            cr.arc(cx, mic_top + mic_width/2, mic_width/2, math.pi, 0)
+            cr.line_to(cx + mic_width/2, mic_top + mic_height - mic_width/2)
+            cr.arc(cx, mic_top + mic_height - mic_width/2, mic_width/2, 0, math.pi)
+            cr.close_path()
+            cr.fill()
+
+            stand_top = mic_top + mic_height + 3
+            stand_radius = mic_width * 0.8
+            cr.set_line_width(3)
+            cr.arc(cx, mic_top + mic_height * 0.7, stand_radius, 0.2 * math.pi, 0.8 * math.pi)
+            cr.stroke()
+
+            stem_top = stand_top + stand_radius * 0.5
+            stem_bottom = stem_top + scale * 0.3
+            cr.set_line_width(3)
+            cr.move_to(cx, stem_top)
+            cr.line_to(cx, stem_bottom)
+            cr.stroke()
+
+            base_width = scale * 0.5
+            cr.move_to(cx - base_width/2, stem_bottom)
+            cr.line_to(cx + base_width/2, stem_bottom)
+            cr.stroke()
+
+        def update_level(self, level, is_speech):
+            self.audio_level = level
+            self.is_speech = is_speech
+            self.level_history.pop(0)
+            self.level_history.append(level)
+            self.drawing_area.queue_draw()
+
+        def set_state(self, state):
+            self.state = state
+            self.drawing_area.queue_draw()
+
+        def animate_processing(self):
+            if self.state == "processing":
+                self.pulse_phase += 0.15
+                self.drawing_area.queue_draw()
+                return True
+            return False
+
+        def position_at_focused_window(self):
+            geom = get_focused_window_geometry()
+            if geom:
+                x, y, w, h = geom
+                self.move(x + (w - self.size) // 2, y + h - self.size - 40)
+            else:
+                screen = Gdk.Screen.get_default()
+                self.move((screen.get_width() - self.size) // 2,
+                         screen.get_height() - self.size - 50)
+
+        def show_recording(self):
+            self.set_state("recording")
+            self.level_history = [0.0] * 32
+            self.position_at_focused_window()
+            self.show_all()
+            self.present()
+
+        def show_processing(self):
+            self.set_state("processing")
+            self.pulse_phase = 0.0
+            GLib.timeout_add(50, self.animate_processing)
+            self.show_all()
+
+        def hide_overlay(self):
+            self.state = "idle"
+            self.hide()
+
+
+# =============================================================================
+# macOS Overlay (simplified - uses terminal notification approach)
+# =============================================================================
+
+if IS_MACOS:
+    class MacOSOverlay:
+        """Simplified overlay for macOS using a floating window"""
+
+        def __init__(self):
+            self.state = "idle"
+            self.level_history = [0.0] * 32
+            self.audio_level = 0.0
+            self.window = None
+            self.timer = None
+
+            if APPKIT_AVAILABLE:
+                self._setup_window()
+
+        def _setup_window(self):
+            """Setup the floating overlay window"""
+            # Create a simple floating window
+            self.size = 140
+            screen = NSScreen.mainScreen()
+            screen_frame = screen.frame()
+
+            # Position at bottom center
+            x = (screen_frame.size.width - self.size) / 2
+            y = 100  # From bottom
+
+            rect = NSMakeRect(x, y, self.size, self.size)
+
+            self.window = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+                rect,
+                NSBorderlessWindowMask,
+                NSBackingStoreBuffered,
+                False
+            )
+            self.window.setLevel_(NSFloatingWindowLevel)
+            self.window.setOpaque_(False)
+            self.window.setBackgroundColor_(NSColor.clearColor())
+            self.window.setIgnoresMouseEvents_(True)
+
+            # Create custom view for drawing
+            self.view = OverlayView.alloc().initWithFrame_(NSMakeRect(0, 0, self.size, self.size))
+            self.view.overlay = self
+            self.window.setContentView_(self.view)
+
+        def update_level(self, level, is_speech):
+            self.audio_level = level
+            self.level_history.pop(0)
+            self.level_history.append(level)
+            if APPKIT_AVAILABLE and self.view:
+                self.view.setNeedsDisplay_(True)
+
+        def set_state(self, state):
+            self.state = state
+            if APPKIT_AVAILABLE and self.view:
+                self.view.setNeedsDisplay_(True)
+
+        def show_recording(self):
+            self.set_state("recording")
+            self.level_history = [0.0] * 32
+            if APPKIT_AVAILABLE and self.window:
+                self.window.orderFront_(None)
+            else:
+                # Fallback: just print to console
+                print("🎤 Recording...", file=sys.stderr)
+
+        def show_processing(self):
+            self.set_state("processing")
+            if APPKIT_AVAILABLE and self.window:
+                self.window.orderFront_(None)
+            else:
+                print("⏳ Processing...", file=sys.stderr)
+
+        def hide_overlay(self):
+            self.state = "idle"
+            if APPKIT_AVAILABLE and self.window:
+                self.window.orderOut_(None)
+
+    if APPKIT_AVAILABLE:
+        class OverlayView(NSView):
+            """Custom NSView for drawing the circular overlay"""
+
+            overlay = None
+
+            def drawRect_(self, rect):
+                if not self.overlay:
                     return
-        except Exception as e:
-            print(f"Position error: {e}", file=sys.stderr)
 
-        # Fallback: center-bottom of screen
-        screen = Gdk.Screen.get_default()
-        self.move((screen.get_width() - self.size) // 2, screen.get_height() - self.size - 50)
+                # Clear background
+                NSColor.clearColor().set()
+                NSBezierPath.fillRect_(rect)
 
-    def show_recording(self):
-        """Show the overlay in recording state"""
-        self.set_state("recording")
-        self.level_history = [0.0] * 32
-        self.position_at_focused_window()
-        self.show_all()
-        self.present()
+                cx = rect.size.width / 2
+                cy = rect.size.height / 2
+                outer_radius = min(rect.size.width, rect.size.height) / 2 - 5
+                inner_radius = outer_radius - 20
 
-    def show_processing(self):
-        """Show processing state with animation"""
-        self.set_state("processing")
-        self.pulse_phase = 0.0
-        GLib.timeout_add(50, self.animate_processing)
-        self.show_all()
+                # Draw dark circle background
+                NSColor.colorWithCalibratedRed_green_blue_alpha_(0.08, 0.08, 0.08, 0.95).set()
+                path = NSBezierPath.bezierPathWithOvalInRect_(
+                    NSMakeRect(cx - outer_radius, cy - outer_radius,
+                              outer_radius * 2, outer_radius * 2)
+                )
+                path.fill()
 
-    def hide_overlay(self):
-        """Hide the overlay"""
-        self.state = "idle"
-        self.hide()
+                # Draw microphone icon (simplified)
+                NSColor.whiteColor().set()
+                mic_width = 15
+                mic_height = 25
+                mic_rect = NSMakeRect(cx - mic_width/2, cy - mic_height/2 + 5,
+                                     mic_width, mic_height)
+                mic_path = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+                    mic_rect, mic_width/2, mic_width/2
+                )
+                mic_path.fill()
 
+                # Draw stand
+                stand_path = NSBezierPath.bezierPath()
+                stand_path.setLineWidth_(2)
+                stand_path.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle_(
+                    NSMakePoint(cx, cy - 5), 12, 200, 340
+                )
+                stand_path.stroke()
+
+                # Draw audio level bars if recording
+                if self.overlay.state == "recording":
+                    num_bars = 32
+                    for i, level in enumerate(self.overlay.level_history):
+                        angle = (i / num_bars) * 2 * math.pi - math.pi / 2
+                        bar_height = 4 + level * 18
+
+                        if level > 0.1:
+                            NSColor.colorWithCalibratedWhite_alpha_(1.0, 0.5 + level * 0.5).set()
+                        else:
+                            NSColor.colorWithCalibratedWhite_alpha_(0.5, 0.4).set()
+
+                        start_r = inner_radius + 5
+                        end_r = start_r + bar_height
+
+                        x1 = cx + start_r * math.cos(angle)
+                        y1 = cy + start_r * math.sin(angle)
+                        x2 = cx + end_r * math.cos(angle)
+                        y2 = cy + end_r * math.sin(angle)
+
+                        bar_path = NSBezierPath.bezierPath()
+                        bar_path.setLineWidth_(3)
+                        bar_path.setLineCapStyle_(1)  # Round
+                        bar_path.moveToPoint_(NSMakePoint(x1, y1))
+                        bar_path.lineToPoint_(NSMakePoint(x2, y2))
+                        bar_path.stroke()
+
+
+# =============================================================================
+# Main Daemon Class
+# =============================================================================
 
 class VoiceToTextDaemon:
     """Main daemon coordinating recording, processing, and UI"""
 
     def __init__(self):
-        self.overlay = CircularOverlay()
+        if IS_LINUX:
+            self.overlay = CircularOverlay()
+        elif IS_MACOS:
+            self.overlay = MacOSOverlay()
+        else:
+            self.overlay = None
+
         self.recording = False
         self.record_process = None
         self.current_recording_file = None
@@ -304,14 +531,12 @@ class VoiceToTextDaemon:
         self.stop_monitoring = False
 
     def _check_combo(self):
-        """Check if any recording combo is pressed"""
         for combo in RECORD_COMBOS:
             if combo <= self.pressed_keys:
                 return True
         return False
 
     def start_recording(self):
-        """Start audio recording"""
         if self.recording:
             return
 
@@ -322,23 +547,18 @@ class VoiceToTextDaemon:
 
         print(f"Recording: {self.current_recording_file}", file=sys.stderr)
 
-        # Show overlay
-        self.overlay.show_recording()
+        if self.overlay:
+            if IS_LINUX:
+                self.overlay.show_recording()
+            else:
+                self.overlay.show_recording()
 
-        # Start recording
-        self.record_process = subprocess.Popen(
-            ['pw-record', '--rate', '16000', '--channels', '1',
-             str(self.current_recording_file)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL
-        )
+        self.record_process = record_audio(self.current_recording_file)
 
-        # Start level monitoring
         self.level_thread = threading.Thread(target=self._monitor_audio_level, daemon=True)
         self.level_thread.start()
 
     def _monitor_audio_level(self):
-        """Monitor audio level by reading the recording file"""
         time.sleep(0.15)
         last_size = 0
 
@@ -360,12 +580,21 @@ class VoiceToTextDaemon:
                                         rms = (sum(s*s for s in samples) / len(samples)) ** 0.5
                                         level = min(1.0, rms / 6000.0)
                                         is_speech = level > 0.1
-                                        GLib.idle_add(self.overlay.update_level, level, is_speech)
+
+                                        if IS_LINUX:
+                                            from gi.repository import GLib
+                                            GLib.idle_add(self.overlay.update_level, level, is_speech)
+                                        elif self.overlay:
+                                            self.overlay.update_level(level, is_speech)
                                 except struct.error:
                                     pass
                         last_size = current_size
                     else:
-                        GLib.idle_add(self.overlay.update_level, 0.02, False)
+                        if IS_LINUX:
+                            from gi.repository import GLib
+                            GLib.idle_add(self.overlay.update_level, 0.02, False)
+                        elif self.overlay:
+                            self.overlay.update_level(0.02, False)
 
             except Exception as e:
                 print(f"Level error: {e}", file=sys.stderr)
@@ -373,7 +602,6 @@ class VoiceToTextDaemon:
             time.sleep(0.04)
 
     def stop_recording(self):
-        """Stop recording and process audio"""
         if not self.recording:
             return
 
@@ -389,7 +617,11 @@ class VoiceToTextDaemon:
                 self.record_process.kill()
             self.record_process = None
 
-        self.overlay.show_processing()
+        if self.overlay:
+            if IS_LINUX:
+                self.overlay.show_processing()
+            else:
+                self.overlay.show_processing()
 
         recording_file = self.current_recording_file
         self.current_recording_file = None
@@ -402,19 +634,18 @@ class VoiceToTextDaemon:
         thread.start()
 
     def _process_recording(self, recording_file):
-        """Process recording with whisper"""
         try:
             time.sleep(0.3)
 
             if not recording_file or not recording_file.exists():
-                self._notify("Recording file not found")
-                GLib.idle_add(self.overlay.hide_overlay)
+                send_notification("Voice to Text", "Recording file not found")
+                self._hide_overlay()
                 return
 
             file_size = recording_file.stat().st_size
             if file_size < 10000:
-                self._notify("Recording too short")
-                GLib.idle_add(self.overlay.hide_overlay)
+                send_notification("Voice to Text", "Recording too short")
+                self._hide_overlay()
                 recording_file.unlink(missing_ok=True)
                 return
 
@@ -439,63 +670,71 @@ class VoiceToTextDaemon:
             transcript = ' '.join(transcript.split())
 
             if not transcript or '[BLANK_AUDIO]' in transcript:
-                self._notify("No speech detected")
+                send_notification("Voice to Text", "No speech detected")
             else:
-                subprocess.run(['xclip', '-selection', 'clipboard'],
-                             input=transcript.encode(), check=True)
-                subprocess.run(['xclip', '-selection', 'primary'],
-                             input=transcript.encode(), check=True)
+                copy_to_clipboard(transcript)
 
                 transcript_file = TRANSCRIPT_DIR / f"{recording_file.stem}_transcript.txt"
                 transcript_file.write_text(transcript)
 
                 display_text = transcript[:60] + "..." if len(transcript) > 60 else transcript
-                self._notify(f"Copied: {display_text}")
+                send_notification("Voice to Text", f"Copied: {display_text}")
                 print(f"Transcript: {transcript}", file=sys.stderr)
 
         except subprocess.TimeoutExpired:
-            self._notify("Processing timed out")
+            send_notification("Voice to Text", "Processing timed out")
         except Exception as e:
-            self._notify(f"Error: {str(e)[:40]}")
+            send_notification("Voice to Text", f"Error: {str(e)[:40]}")
             print(f"Error: {e}", file=sys.stderr)
         finally:
-            GLib.idle_add(self.overlay.hide_overlay)
+            self._hide_overlay()
 
-    def _notify(self, message):
-        """Send desktop notification"""
-        try:
-            subprocess.run(['notify-send', '-t', '3000', 'Voice to Text', message],
-                         check=False, capture_output=True)
-        except:
-            pass
-        print(f"Notify: {message}", file=sys.stderr)
+    def _hide_overlay(self):
+        if self.overlay:
+            if IS_LINUX:
+                from gi.repository import GLib
+                GLib.idle_add(self.overlay.hide_overlay)
+            else:
+                self.overlay.hide_overlay()
 
     def on_key_press(self, key):
-        """Handle key press"""
         self.pressed_keys.add(key)
         if self._check_combo() and not self.recording:
-            GLib.idle_add(self.start_recording)
+            if IS_LINUX:
+                from gi.repository import GLib
+                GLib.idle_add(self.start_recording)
+            else:
+                self.start_recording()
 
     def on_key_release(self, key):
-        """Handle key release"""
         self.pressed_keys.discard(key)
         if self.recording:
-            if key in (keyboard.Key.ctrl_l, keyboard.Key.ctrl_r,
-                      keyboard.Key.alt_l, keyboard.Key.alt_r,
-                      keyboard.Key.space):
-                GLib.idle_add(self.stop_recording)
+            if key in MODIFIER_KEYS:
+                if IS_LINUX:
+                    from gi.repository import GLib
+                    GLib.idle_add(self.stop_recording)
+                else:
+                    self.stop_recording()
 
     def run(self):
-        """Start the daemon"""
         listener = keyboard.Listener(
             on_press=self.on_key_press,
             on_release=self.on_key_release
         )
         listener.start()
-        print("Voice-to-Text running. Hold Ctrl+Alt+Space to record.", file=sys.stderr)
+
+        hotkey = "Cmd+Alt+Space" if IS_MACOS else "Ctrl+Alt+Space"
+        print(f"Voice-to-Text running. Hold {hotkey} to record.", file=sys.stderr)
 
         try:
-            Gtk.main()
+            if IS_LINUX:
+                Gtk.main()
+            elif IS_MACOS and APPKIT_AVAILABLE:
+                AppHelper.runConsoleEventLoop()
+            else:
+                # Fallback: simple loop
+                while True:
+                    time.sleep(1)
         except KeyboardInterrupt:
             pass
         finally:
@@ -527,7 +766,9 @@ def main():
     lock_fd.flush()
 
     def signal_handler(sig, frame):
-        Gtk.main_quit()
+        if IS_LINUX:
+            Gtk.main_quit()
+        sys.exit(0)
 
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)

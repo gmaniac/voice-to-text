@@ -1,12 +1,14 @@
 # Voice-to-Text
 
-A local, privacy-focused voice transcription tool for Linux. Hold a hotkey to record, release to transcribe. All processing happens on your machine using [whisper.cpp](https://github.com/ggerganov/whisper.cpp).
+A local, privacy-focused voice transcription tool for **Linux** and **macOS**. Hold a hotkey to record, release to transcribe. All processing happens on your machine using [whisper.cpp](https://github.com/ggerganov/whisper.cpp).
 
 ![Demo](assets/demo.gif)
 
 ## Features
 
-- **Hold-to-record**: Hold `Ctrl+Alt+Space` to record, release to transcribe
+- **Hold-to-record**: Hold the hotkey to record, release to transcribe
+  - Linux: `Ctrl+Alt+Space`
+  - macOS: `Cmd+Alt+Space`
 - **Visual feedback**: Circular overlay with real-time audio level visualization
 - **Fast local processing**: Uses whisper.cpp for CPU-based transcription
 - **Privacy-first**: All audio stays on your machine
@@ -15,18 +17,38 @@ A local, privacy-focused voice transcription tool for Linux. Hold a hotkey to re
 
 ## Requirements
 
-- Linux with X11 (GNOME, KDE, XFCE, etc.)
+### Linux
+- X11 desktop (GNOME, KDE, XFCE, etc.)
 - PipeWire or PulseAudio
 - Python 3.8+
-- ~500MB disk space (for whisper model and dependencies)
+- ~500MB disk space
+
+### macOS
+- macOS 10.15+ (Catalina or later)
+- Homebrew (will be installed if missing)
+- Python 3.8+
+- ~500MB disk space
+- Accessibility permissions for keyboard monitoring
 
 ## Quick Install
 
+### Linux
+
 ```bash
-git clone https://github.com/YOUR_USERNAME/voice-to-text.git
+git clone https://github.com/gmaniac/voice-to-text.git
 cd voice-to-text
 ./install.sh
 ```
+
+### macOS
+
+```bash
+git clone https://github.com/gmaniac/voice-to-text.git
+cd voice-to-text
+./install-macos.sh
+```
+
+**Note:** On macOS, you'll need to grant accessibility permissions when prompted. Go to **System Preferences → Security & Privacy → Privacy → Accessibility** and enable your terminal app and Python.
 
 The installer will:
 1. Install system dependencies
@@ -55,7 +77,7 @@ vtt-logs
 
 ### Recording
 
-1. **Hold** `Ctrl+Alt+Space` - overlay appears, recording starts
+1. **Hold** the hotkey (`Ctrl+Alt+Space` on Linux, `Cmd+Alt+Space` on macOS) - overlay appears, recording starts
 2. **Speak** - watch the audio visualization respond
 3. **Release** - overlay shows processing spinner
 4. **Done** - text is copied to clipboard, notification shown
@@ -115,6 +137,7 @@ vtt-logs
 
 ### No audio detected
 
+**Linux:**
 ```bash
 # Test microphone
 pw-record --rate 16000 test.wav
@@ -124,6 +147,18 @@ pw-play test.wav
 
 # Check default source
 pactl get-default-source
+```
+
+**macOS:**
+```bash
+# Test microphone
+sox -d -r 16000 -c 1 test.wav
+# Speak, then Ctrl+C
+# Play back
+afplay test.wav
+
+# Check microphone permissions
+# System Preferences → Security & Privacy → Privacy → Microphone
 ```
 
 ### Overlay doesn't appear
@@ -140,6 +175,11 @@ pactl get-default-source
 ~/.local/share/voice-to-text/test-keyboard.py
 ```
 
+**macOS only:** If hotkeys aren't detected, check accessibility permissions:
+1. Go to **System Preferences → Security & Privacy → Privacy → Accessibility**
+2. Make sure your terminal app (Terminal, iTerm2, etc.) is enabled
+3. If using a Python from Homebrew, add `/usr/local/bin/python3` or the relevant Python path
+
 ## Uninstall
 
 ```bash
@@ -151,12 +191,13 @@ cd voice-to-text
 
 ```
 voice-to-text/
-├── install.sh          # Main installer
-├── uninstall.sh        # Uninstaller
+├── install.sh          # Linux installer
+├── install-macos.sh    # macOS installer
+├── uninstall.sh        # Cross-platform uninstaller
 ├── README.md           # This file
 ├── LICENSE             # MIT License
 ├── scripts/
-│   ├── daemon.py       # Main daemon
+│   ├── daemon.py       # Main daemon (cross-platform)
 │   ├── test-overlay.py # Overlay test
 │   └── test-keyboard.py# Keyboard test
 └── assets/
@@ -166,10 +207,16 @@ voice-to-text/
 ## How It Works
 
 1. **Keyboard listener** (pynput) monitors for the hotkey combination
-2. **Recording** (pw-record) captures audio at 16kHz mono
+2. **Recording** captures audio at 16kHz mono
+   - Linux: `pw-record` (PipeWire)
+   - macOS: `sox` (SoX audio toolkit)
 3. **Visualization** reads the WAV file in real-time to display audio levels
+   - Linux: GTK3/Cairo overlay
+   - macOS: AppKit/PyObjC overlay
 4. **Transcription** (whisper.cpp) processes the audio locally
-5. **Clipboard** (xclip) copies the result
+5. **Clipboard** copies the result
+   - Linux: `xclip`
+   - macOS: `pbcopy`
 
 ## Contributing
 
@@ -179,6 +226,7 @@ Pull requests welcome! Some ideas:
 - [ ] System tray icon
 - [ ] Multiple language support
 - [ ] Audio device selection
+- [ ] Windows support
 
 ## License
 
