@@ -1,13 +1,13 @@
 # Voice-to-Text
 
-A local, privacy-focused voice transcription tool for **Linux** and **macOS**. Hold a hotkey to record, release to transcribe. All processing happens on your machine using [whisper.cpp](https://github.com/ggerganov/whisper.cpp).
+A local, privacy-focused voice transcription tool for **Linux**, **macOS**, and **Windows**. Hold a hotkey to record, release to transcribe. All processing happens on your machine using [whisper.cpp](https://github.com/ggerganov/whisper.cpp).
 
 ![Demo](assets/demo.gif)
 
 ## Features
 
 - **Hold-to-record**: Hold the hotkey to record, release to transcribe
-  - Linux: `Ctrl+Alt+Space`
+  - Linux/Windows: `Ctrl+Alt+Space`
   - macOS: `Cmd+Alt+Space`
 - **Visual feedback**: Circular overlay with real-time audio level visualization
 - **Fast local processing**: Uses whisper.cpp for CPU-based transcription
@@ -30,6 +30,13 @@ A local, privacy-focused voice transcription tool for **Linux** and **macOS**. H
 - ~500MB disk space
 - Accessibility permissions for keyboard monitoring
 
+### Windows
+- Windows 10 or later
+- Python 3.8+ (from python.org)
+- Git (from git-scm.com)
+- Visual Studio Build Tools (for compiling whisper.cpp)
+- ~500MB disk space
+
 ## Quick Install
 
 ### Linux
@@ -49,6 +56,16 @@ cd voice-to-text
 ```
 
 **Note:** On macOS, you'll need to grant accessibility permissions when prompted. Go to **System Preferences → Security & Privacy → Privacy → Accessibility** and enable your terminal app and Python.
+
+### Windows
+
+```powershell
+git clone https://github.com/gmaniac/voice-to-text.git
+cd voice-to-text
+.\install-windows.ps1
+```
+
+**Note:** You may need to run `Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser` first to allow running PowerShell scripts.
 
 The installer will:
 1. Install system dependencies
@@ -77,7 +94,7 @@ vtt-logs
 
 ### Recording
 
-1. **Hold** the hotkey (`Ctrl+Alt+Space` on Linux, `Cmd+Alt+Space` on macOS) - overlay appears, recording starts
+1. **Hold** the hotkey (`Ctrl+Alt+Space` on Linux/Windows, `Cmd+Alt+Space` on macOS) - overlay appears, recording starts
 2. **Speak** - watch the audio visualization respond
 3. **Release** - overlay shows processing spinner
 4. **Done** - text is copied to clipboard, notification shown
@@ -161,6 +178,15 @@ afplay test.wav
 # System Preferences → Security & Privacy → Privacy → Microphone
 ```
 
+**Windows:**
+```powershell
+# Check microphone in Settings → Privacy → Microphone
+# Make sure apps can access your microphone
+
+# Test with Voice Recorder app or:
+python -c "import sounddevice as sd; print(sd.query_devices())"
+```
+
 ### Overlay doesn't appear
 
 ```bash
@@ -182,26 +208,35 @@ afplay test.wav
 
 ## Uninstall
 
+**Linux/macOS:**
 ```bash
 cd voice-to-text
 ./uninstall.sh
+```
+
+**Windows:**
+```powershell
+cd voice-to-text
+.\uninstall-windows.ps1
 ```
 
 ## Project Structure
 
 ```
 voice-to-text/
-├── install.sh          # Linux installer
-├── install-macos.sh    # macOS installer
-├── uninstall.sh        # Cross-platform uninstaller
-├── README.md           # This file
-├── LICENSE             # MIT License
+├── install.sh            # Linux installer
+├── install-macos.sh      # macOS installer
+├── install-windows.ps1   # Windows installer
+├── uninstall.sh          # Linux/macOS uninstaller
+├── uninstall-windows.ps1 # Windows uninstaller
+├── README.md             # This file
+├── LICENSE               # MIT License
 ├── scripts/
-│   ├── daemon.py       # Main daemon (cross-platform)
-│   ├── test-overlay.py # Overlay test
-│   └── test-keyboard.py# Keyboard test
+│   ├── daemon.py         # Main daemon (cross-platform)
+│   ├── test-overlay.py   # Overlay test
+│   └── test-keyboard.py  # Keyboard test
 └── assets/
-    └── demo.gif        # Demo animation
+    └── demo.gif          # Demo animation
 ```
 
 ## How It Works
@@ -210,13 +245,16 @@ voice-to-text/
 2. **Recording** captures audio at 16kHz mono
    - Linux: `pw-record` (PipeWire)
    - macOS: `sox` (SoX audio toolkit)
+   - Windows: `sounddevice` (Python library)
 3. **Visualization** reads the WAV file in real-time to display audio levels
    - Linux: GTK3/Cairo overlay
    - macOS: AppKit/PyObjC overlay
+   - Windows: tkinter overlay
 4. **Transcription** (whisper.cpp) processes the audio locally
 5. **Clipboard** copies the result
    - Linux: `xclip`
    - macOS: `pbcopy`
+   - Windows: `clip.exe`
 
 ## Contributing
 
@@ -226,7 +264,7 @@ Pull requests welcome! Some ideas:
 - [ ] System tray icon
 - [ ] Multiple language support
 - [ ] Audio device selection
-- [ ] Windows support
+- [ ] GPU acceleration for whisper.cpp
 
 ## License
 

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
 Voice-to-Text Daemon with Hold-to-Record
-- Hold Ctrl+Alt+Space (Linux) or Cmd+Alt+Space (macOS) to record
+- Hold Ctrl+Alt+Space (Linux/Windows) or Cmd+Alt+Space (macOS) to record
 - Circular overlay with radial audio visualization
 - Processes audio with whisper.cpp on release
-- Cross-platform: Linux and macOS
+- Cross-platform: Linux, macOS, and Windows
 """
 
 import subprocess
@@ -22,6 +22,7 @@ from datetime import datetime
 # Detect platform
 IS_MACOS = platform.system() == "Darwin"
 IS_LINUX = platform.system() == "Linux"
+IS_WINDOWS = platform.system() == "Windows"
 
 # Platform-specific imports
 if IS_LINUX:
@@ -30,7 +31,7 @@ if IS_LINUX:
     gi.require_version('Gdk', '3.0')
     from gi.repository import Gtk, Gdk, GLib
 elif IS_MACOS:
-    # macOS uses a simpler approach - AppKit for overlay
+    # macOS uses AppKit for overlay
     try:
         from AppKit import (NSWindow, NSView, NSColor, NSBezierPath,
                            NSApplication, NSFloatingWindowLevel,
@@ -44,6 +45,16 @@ elif IS_MACOS:
     except ImportError:
         APPKIT_AVAILABLE = False
         print("AppKit not available - overlay disabled on macOS", file=sys.stderr)
+elif IS_WINDOWS:
+    # Windows uses tkinter for overlay (comes with Python)
+    import tkinter as tk
+    try:
+        import sounddevice as sd
+        import numpy as np
+        SOUNDDEVICE_AVAILABLE = True
+    except ImportError:
+        SOUNDDEVICE_AVAILABLE = False
+        print("sounddevice not available - using PowerShell fallback", file=sys.stderr)
 
 # Try to import pynput
 PYNPUT_AVAILABLE = False
@@ -78,7 +89,7 @@ if IS_MACOS:
                      keyboard.Key.alt_l, keyboard.Key.alt_r,
                      keyboard.Key.space)
 else:
-    # Ctrl+Alt+Space on Linux
+    # Ctrl+Alt+Space on Linux and Windows
     RECORD_COMBOS = [
         {keyboard.Key.ctrl_l, keyboard.Key.alt_l, keyboard.Key.space},
         {keyboard.Key.ctrl_r, keyboard.Key.alt_l, keyboard.Key.space},
@@ -95,7 +106,7 @@ else:
 # =============================================================================
 
 def record_audio(output_path):
-    """Start audio recording, returns process handle"""
+    """Start audio recording, returns process handle or recording thread"""
     if IS_MACOS:
         # Use sox on macOS (installed via Homebrew)
         return subprocess.Popen(
@@ -103,6 +114,19 @@ def record_audio(output_path):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL
         )
+    elif IS_WINDOWS:
+        # Use sounddevice on Windows if available, else PowerShell fallback
+        if SOUNDDEVICE_AVAILABLE:
+            return WindowsRecorder(output_path)
+        else:
+            # PowerShell fallback using ffmpeg (if installed)
+            return subprocess.Popen(
+                ['ffmpeg', '-f', 'dshow', '-i', 'audio=Microphone',
+                 '-ar', '16000', '-ac', '1', str(output_path), '-y'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW
+            )
     else:
         # Use pw-record on Linux
         return subprocess.Popen(
@@ -112,10 +136,59 @@ def record_audio(output_path):
         )
 
 
+class WindowsRecorder:
+    """Recording class for Windows using sounddevice"""
+
+    def __init__(self, output_path):
+        self.output_path = output_path
+        self.recording = True
+        self.frames = []
+        self.sample_rate = 16000
+        self.thread = threading.Thread(target=self._record, daemon=True)
+        self.thread.start()
+
+    def _record(self):
+        """Record audio in a separate thread"""
+        import wave
+
+        def callback(indata, frames, time_info, status):
+            if self.recording:
+                self.frames.append(indata.copy())
+
+        with sd.InputStream(samplerate=self.sample_rate, channels=1,
+                           dtype='int16', callback=callback):
+            while self.recording:
+                time.sleep(0.1)
+
+        # Write to WAV file
+        if self.frames:
+            with wave.open(str(self.output_path), 'wb') as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)  # 16-bit
+                wf.setframerate(self.sample_rate)
+                wf.writeframes(np.concatenate(self.frames).tobytes())
+
+    def send_signal(self, sig):
+        """Stop recording (mimics subprocess interface)"""
+        self.recording = False
+
+    def wait(self, timeout=None):
+        """Wait for recording to finish"""
+        self.thread.join(timeout=timeout)
+
+    def kill(self):
+        """Force stop"""
+        self.recording = False
+
+
 def copy_to_clipboard(text):
     """Copy text to system clipboard"""
     if IS_MACOS:
         subprocess.run(['pbcopy'], input=text.encode(), check=True)
+    elif IS_WINDOWS:
+        # Use clip.exe on Windows
+        subprocess.run(['clip'], input=text.encode('utf-16-le'), check=True,
+                      creationflags=subprocess.CREATE_NO_WINDOW)
     else:
         subprocess.run(['xclip', '-selection', 'clipboard'],
                       input=text.encode(), check=True)
@@ -130,6 +203,20 @@ def send_notification(title, message):
             # Use osascript for macOS notifications
             script = f'display notification "{message}" with title "{title}"'
             subprocess.run(['osascript', '-e', script], check=False, capture_output=True)
+        elif IS_WINDOWS:
+            # Use PowerShell toast notification on Windows
+            ps_script = f'''
+            [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+            $template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+            $textNodes = $template.GetElementsByTagName("text")
+            $textNodes.Item(0).AppendChild($template.CreateTextNode("{title}")) | Out-Null
+            $textNodes.Item(1).AppendChild($template.CreateTextNode("{message}")) | Out-Null
+            $toast = [Windows.UI.Notifications.ToastNotification]::new($template)
+            [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("Voice-to-Text").Show($toast)
+            '''
+            subprocess.run(['powershell', '-Command', ps_script],
+                          check=False, capture_output=True,
+                          creationflags=subprocess.CREATE_NO_WINDOW if IS_WINDOWS else 0)
         else:
             subprocess.run(['notify-send', '-t', '3000', title, message],
                           check=False, capture_output=True)
@@ -142,6 +229,22 @@ def get_focused_window_geometry():
     """Get geometry of focused window, returns (x, y, width, height) or None"""
     if IS_MACOS:
         # macOS - just use screen center for now
+        return None
+    elif IS_WINDOWS:
+        # Windows - use ctypes to get foreground window geometry
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetForegroundWindow()
+            if hwnd:
+                rect = wintypes.RECT()
+                user32.GetWindowRect(hwnd, ctypes.byref(rect))
+                return (rect.left, rect.top,
+                       rect.right - rect.left, rect.bottom - rect.top)
+        except:
+            pass
         return None
     else:
         try:
@@ -509,6 +612,196 @@ if IS_MACOS:
 
 
 # =============================================================================
+# Windows Overlay (using tkinter)
+# =============================================================================
+
+if IS_WINDOWS:
+    class WindowsOverlay:
+        """Circular overlay for Windows using tkinter"""
+
+        def __init__(self):
+            self.state = "idle"
+            self.level_history = [0.0] * 32
+            self.audio_level = 0.0
+            self.size = 140
+            self.root = None
+            self.canvas = None
+            self.pulse_phase = 0.0
+            self._setup_window()
+
+        def _setup_window(self):
+            """Setup the floating overlay window"""
+            self.root = tk.Tk()
+            self.root.withdraw()  # Hide initially
+
+            # Remove window decorations and make it topmost
+            self.root.overrideredirect(True)
+            self.root.attributes('-topmost', True)
+            self.root.attributes('-alpha', 0.95)
+
+            # Make window click-through (Windows-specific)
+            try:
+                self.root.attributes('-transparentcolor', 'black')
+            except:
+                pass
+
+            # Create canvas for drawing
+            self.canvas = tk.Canvas(
+                self.root, width=self.size, height=self.size,
+                bg='black', highlightthickness=0
+            )
+            self.canvas.pack()
+
+            # Position at bottom center of screen
+            screen_width = self.root.winfo_screenwidth()
+            screen_height = self.root.winfo_screenheight()
+            x = (screen_width - self.size) // 2
+            y = screen_height - self.size - 100
+            self.root.geometry(f"{self.size}x{self.size}+{x}+{y}")
+
+        def _draw(self):
+            """Draw the overlay"""
+            if not self.canvas:
+                return
+
+            self.canvas.delete("all")
+            cx, cy = self.size / 2, self.size / 2
+            outer_radius = self.size / 2 - 5
+            inner_radius = outer_radius - 20
+
+            # Dark circle background
+            self.canvas.create_oval(
+                cx - outer_radius, cy - outer_radius,
+                cx + outer_radius, cy + outer_radius,
+                fill='#141414', outline=''
+            )
+
+            # Draw guide dots
+            dot_radius = inner_radius + 2
+            for i in range(48):
+                angle = (i / 48) * 2 * math.pi - math.pi / 2
+                dot_x = cx + dot_radius * math.cos(angle)
+                dot_y = cy + dot_radius * math.sin(angle)
+                self.canvas.create_oval(
+                    dot_x - 1.2, dot_y - 1.2, dot_x + 1.2, dot_y + 1.2,
+                    fill='#666666', outline=''
+                )
+
+            # Draw audio level bars if recording
+            if self.state == "recording":
+                for i, level in enumerate(self.level_history):
+                    angle = (i / 32) * 2 * math.pi - math.pi / 2
+                    bar_height = 4 + level * 18
+
+                    if level > 0.1:
+                        alpha = int(128 + level * 127)
+                        color = f'#{alpha:02x}{alpha:02x}{alpha:02x}'
+                    else:
+                        color = '#666666'
+
+                    start_r = inner_radius + 5
+                    end_r = start_r + bar_height
+
+                    x1 = cx + start_r * math.cos(angle)
+                    y1 = cy + start_r * math.sin(angle)
+                    x2 = cx + end_r * math.cos(angle)
+                    y2 = cy + end_r * math.sin(angle)
+
+                    self.canvas.create_line(x1, y1, x2, y2, fill=color, width=3)
+
+            elif self.state == "processing":
+                # Processing spinner
+                for i in range(8):
+                    angle = self.pulse_phase + (i / 8) * 2 * math.pi
+                    alpha = int(50 + 150 * ((8 - i) / 8))
+                    color = f'#6699{alpha:02x}'
+
+                    arc_start = angle - 0.15
+                    arc_end = angle + 0.15
+                    x1 = cx + (inner_radius + 10) * math.cos(arc_start)
+                    y1 = cy + (inner_radius + 10) * math.sin(arc_start)
+                    x2 = cx + (inner_radius + 10) * math.cos(arc_end)
+                    y2 = cy + (inner_radius + 10) * math.sin(arc_end)
+                    self.canvas.create_line(x1, y1, x2, y2, fill=color, width=4)
+
+            # Draw microphone icon
+            mic_width = 18
+            mic_height = 30
+            mic_top = cy - mic_height * 0.5
+
+            # Microphone body (rounded rectangle via oval)
+            self.canvas.create_oval(
+                cx - mic_width/2, mic_top,
+                cx + mic_width/2, mic_top + mic_height,
+                fill='white', outline=''
+            )
+
+            # Microphone stand (arc)
+            self.canvas.create_arc(
+                cx - 15, cy - 10, cx + 15, cy + 20,
+                start=200, extent=140, style='arc',
+                outline='white', width=3
+            )
+
+            # Stand stem
+            self.canvas.create_line(cx, cy + 15, cx, cy + 25, fill='white', width=3)
+
+            # Stand base
+            self.canvas.create_line(cx - 10, cy + 25, cx + 10, cy + 25, fill='white', width=3)
+
+        def update_level(self, level, is_speech):
+            self.audio_level = level
+            self.level_history.pop(0)
+            self.level_history.append(level)
+            if self.root:
+                self.root.after(0, self._draw)
+
+        def set_state(self, state):
+            self.state = state
+            if self.root:
+                self.root.after(0, self._draw)
+
+        def _animate_processing(self):
+            if self.state == "processing":
+                self.pulse_phase += 0.15
+                self._draw()
+                self.root.after(50, self._animate_processing)
+
+        def show_recording(self):
+            self.set_state("recording")
+            self.level_history = [0.0] * 32
+            if self.root:
+                # Position at focused window
+                geom = get_focused_window_geometry()
+                if geom:
+                    x, y, w, h = geom
+                    self.root.geometry(f"{self.size}x{self.size}+{x + (w - self.size) // 2}+{y + h - self.size - 40}")
+                self.root.deiconify()
+                self.root.lift()
+
+        def show_processing(self):
+            self.set_state("processing")
+            self.pulse_phase = 0.0
+            if self.root:
+                self.root.after(50, self._animate_processing)
+
+        def hide_overlay(self):
+            self.state = "idle"
+            if self.root:
+                self.root.withdraw()
+
+        def mainloop(self):
+            """Run tkinter mainloop"""
+            if self.root:
+                self.root.mainloop()
+
+        def quit(self):
+            """Quit tkinter"""
+            if self.root:
+                self.root.quit()
+
+
+# =============================================================================
 # Main Daemon Class
 # =============================================================================
 
@@ -520,6 +813,8 @@ class VoiceToTextDaemon:
             self.overlay = CircularOverlay()
         elif IS_MACOS:
             self.overlay = MacOSOverlay()
+        elif IS_WINDOWS:
+            self.overlay = WindowsOverlay()
         else:
             self.overlay = None
 
@@ -611,10 +906,15 @@ class VoiceToTextDaemon:
 
         if self.record_process:
             try:
-                self.record_process.send_signal(signal.SIGINT)
+                if IS_WINDOWS:
+                    # Windows doesn't have SIGINT, use terminate
+                    self.record_process.send_signal(signal.SIGTERM) if hasattr(self.record_process, 'send_signal') else None
+                else:
+                    self.record_process.send_signal(signal.SIGINT)
                 self.record_process.wait(timeout=2)
             except:
-                self.record_process.kill()
+                if hasattr(self.record_process, 'kill'):
+                    self.record_process.kill()
             self.record_process = None
 
         if self.overlay:
@@ -731,6 +1031,9 @@ class VoiceToTextDaemon:
                 Gtk.main()
             elif IS_MACOS and APPKIT_AVAILABLE:
                 AppHelper.runConsoleEventLoop()
+            elif IS_WINDOWS and self.overlay:
+                # Run tkinter mainloop for Windows
+                self.overlay.mainloop()
             else:
                 # Fallback: simple loop
                 while True:
@@ -741,6 +1044,8 @@ class VoiceToTextDaemon:
             listener.stop()
             if self.recording:
                 self.stop_recording()
+            if IS_WINDOWS and self.overlay:
+                self.overlay.quit()
             print("Stopped", file=sys.stderr)
 
 
@@ -753,14 +1058,25 @@ def main():
         print(f"ERROR: Model not found: {WHISPER_MODEL}", file=sys.stderr)
         sys.exit(1)
 
-    import fcntl
-    lock_file = Path("/tmp/voice-to-text-daemon.lock")
-    lock_fd = open(lock_file, 'w')
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except IOError:
-        print("Already running. Kill first: pkill -f voice-to-text-daemon", file=sys.stderr)
-        sys.exit(1)
+    # Platform-specific file locking
+    if IS_WINDOWS:
+        import msvcrt
+        lock_file = Path(os.environ.get('TEMP', 'C:\\Temp')) / "voice-to-text-daemon.lock"
+        lock_fd = open(lock_file, 'w')
+        try:
+            msvcrt.locking(lock_fd.fileno(), msvcrt.LK_NBLCK, 1)
+        except IOError:
+            print("Already running. Check Task Manager for voice-to-text-daemon", file=sys.stderr)
+            sys.exit(1)
+    else:
+        import fcntl
+        lock_file = Path("/tmp/voice-to-text-daemon.lock")
+        lock_fd = open(lock_file, 'w')
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except IOError:
+            print("Already running. Kill first: pkill -f voice-to-text-daemon", file=sys.stderr)
+            sys.exit(1)
 
     lock_fd.write(str(os.getpid()))
     lock_fd.flush()
@@ -768,10 +1084,13 @@ def main():
     def signal_handler(sig, frame):
         if IS_LINUX:
             Gtk.main_quit()
+        elif IS_WINDOWS:
+            pass  # Windows handles this differently
         sys.exit(0)
 
     signal.signal(signal.SIGINT, signal_handler)
-    signal.signal(signal.SIGTERM, signal_handler)
+    if not IS_WINDOWS:
+        signal.signal(signal.SIGTERM, signal_handler)
 
     daemon = VoiceToTextDaemon()
     daemon.run()
